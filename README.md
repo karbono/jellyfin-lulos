@@ -6,8 +6,8 @@ Al abrir la app por primera vez, conecta directamente al servidor y solo pide us
 
 ## Descarga
 
-- Página web: `https://dl.karbono.es/jellyfin`
-- Enlace directo APK: `https://dl.karbono.es/jellyfin/apk`
+- Página web: `https://app.karbono.es/jellyfin`
+- Enlace directo APK: `https://app.karbono.es/jellyfin/apk`
 
 ## Parche AV1 (app de TV)
 
