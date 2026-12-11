@@ -15,7 +15,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   UPSTREAM_REPO: Moonfin-Client/Smart-TV
@@ -62,8 +62,11 @@ jobs:
           fi
 
   build:
+    # Runs upstream code (npm ci, packagers): read-only token, no secrets.
     needs: check
     if: needs.check.outputs.should_build == 'true'
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -112,8 +115,13 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
-          IPK=$(ls upstream/out/Moonfin_webOS_v*.ipk)
-          WGT=$(ls upstream/out/Moonfin_Tizen_Regular_v*.wgt)
+          shopt -s nullglob
+          IPKS=(upstream/out/Moonfin_webOS_v*.ipk)
+          WGTS=(upstream/out/Moonfin_Tizen_Regular_v*.wgt)
+          [ "${#IPKS[@]}" -eq 1 ] || { echo "Expected exactly one webOS ipk, found ${#IPKS[@]}" >&2; exit 1; }
+          [ "${#WGTS[@]}" -eq 1 ] || { echo "Expected exactly one Tizen wgt, found ${#WGTS[@]}" >&2; exit 1; }
+          IPK="${IPKS[0]}"
+          WGT="${WGTS[0]}"
           DIST="dist"
           mkdir -p "$DIST"
           cp "$IPK" "$DIST/moonfin-webos.ipk"
@@ -124,10 +132,37 @@ jobs:
           (cd "$DIST" && sha256sum moonfin-webos.ipk moonfin-tizen.wgt > moonfin-tv-SHA256SUMS.txt)
           cat "$DIST/moonfin-tv-SHA256SUMS.txt"
 
+      - name: Hand the assets to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: moonfin-tv-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    # Only job with write access; it runs no build code, just uploads to the release.
+    needs: build
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: custom-release
+      cancel-in-progress: false
+    steps:
+      - name: Get assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: moonfin-tv-dist
+          path: dist
+
       - name: Upload Smart TV assets to custom release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if gh release view custom >/dev/null 2>&1; then
             gh release upload custom \
               dist/moonfin-webos.ipk \

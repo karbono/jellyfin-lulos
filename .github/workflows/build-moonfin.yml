@@ -15,7 +15,7 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   UPSTREAM_REPO: Moonfin-Client/Moonfin-Core
@@ -62,8 +62,11 @@ jobs:
           fi
 
   build:
+    # Runs upstream code (Flutter/Gradle/pub): no secrets and a read-only token here.
     needs: check
     if: needs.check.outputs.should_build == 'true'
+    permissions:
+      contents: read
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -127,7 +130,34 @@ jobs:
             --build-number "$BUILD_NUMBER" \
             --dart-define=DISTRIBUTION_CHANNEL=apk
 
-      - name: Sign release APK (isolated, no upstream code runs here)
+      - name: Hand the unsigned APK to the signing job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: moonfin-unsigned
+          path: upstream/build/app/outputs/flutter-apk/app-mobile-release.apk
+          if-no-files-found: error
+          retention-days: 1
+
+  sign:
+    # Clean runner: only our repo and the APK artifact, no upstream code ever runs here.
+    needs: [check, build]
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out customizer repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Get unsigned APK
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: moonfin-unsigned
+          path: unsigned
+
+      - name: Sign release APK
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
           RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
@@ -136,7 +166,7 @@ jobs:
         run: |
           set -euo pipefail
           test -n "$RELEASE_KEYSTORE_BASE64" || { echo 'Missing RELEASE_KEYSTORE_BASE64 secret.' >&2; exit 1; }
-          UNSIGNED=upstream/build/app/outputs/flutter-apk/app-mobile-release.apk
+          UNSIGNED=unsigned/app-mobile-release.apk
           test -f "$UNSIGNED" || { echo "Built APK not found" >&2; exit 1; }
           BT_DIR=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -n 1)
           KEYSTORE="$RUNNER_TEMP/release-key.jks"
@@ -157,25 +187,51 @@ jobs:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
           APK="signed/signed.apk"
-          test -f "$APK" || { echo "Built Moonfin APK not found" >&2; exit 1; }
+          test -f "$APK" || { echo "Signed Moonfin APK not found" >&2; exit 1; }
           BT_DIR=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -n 1)
+          # applicationId of upstream's "mobile" flavor (android/app/build.gradle): one APK for phones and TV.
           "${BT_DIR}aapt2" dump badging "$APK" | grep -q "^package: name='org.moonfin.androidtv'" \
-            || { echo "Unexpected applicationId" >&2; exit 1; }
+            || { echo "Unexpected applicationId (upstream mobile flavor changed?)" >&2; exit 1; }
           "${BT_DIR}aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|leanback-launchable|uses-feature-not-required: name='android.software.leanback')" || true
           DIST="dist"
           mkdir -p "$DIST"
-
           cp "$APK" "$DIST/moonfin.apk"
           python3 scripts/verify_moonfin.py "$DIST/moonfin.apk"
-
           printf '%s\n' "$VERSION" > "$DIST/moonfin-VERSION.txt"
           (cd "$DIST" && sha256sum moonfin.apk > moonfin-SHA256SUMS.txt)
           cat "$DIST/moonfin-SHA256SUMS.txt"
 
+      - name: Hand the signed assets to the publish job
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: moonfin-dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    # Only job with write access; it runs no build code, just uploads to the release.
+    needs: sign
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: custom-release
+      cancel-in-progress: false
+    steps:
+      - name: Get signed assets
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: moonfin-dist
+          path: dist
+
       - name: Upload Moonfin assets to custom release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
+          set -euo pipefail
           if gh release view custom >/dev/null 2>&1; then
             gh release upload custom \
               dist/moonfin.apk \
