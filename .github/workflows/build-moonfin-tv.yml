@@ -69,6 +69,8 @@ jobs:
     steps:
       - name: Check out customizer repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Clone upstream Moonfin Smart-TV (${{ needs.check.outputs.tag }})
         env:
@@ -130,14 +132,14 @@ jobs:
             gh release upload custom \
               dist/moonfin-webos.ipk \
               dist/moonfin-tizen.wgt \
-              dist/moonfin-tv-VERSION.txt \
               dist/moonfin-tv-SHA256SUMS.txt \
               --clobber
           else
             gh release create custom \
               dist/moonfin-webos.ipk \
               dist/moonfin-tizen.wgt \
-              dist/moonfin-tv-VERSION.txt \
               dist/moonfin-tv-SHA256SUMS.txt \
               --title "Jellyfin lulospi"
           fi
+          # The version marker goes last: the scheduled check only trusts it once the rest is up.
+          gh release upload custom dist/moonfin-tv-VERSION.txt --clobber

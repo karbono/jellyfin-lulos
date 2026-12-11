@@ -69,6 +69,8 @@ jobs:
     steps:
       - name: Check out customizer repo
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
       - name: Clone upstream Moonfin-Core (${{ needs.check.outputs.tag }})
         env:
@@ -141,7 +143,7 @@ jobs:
           trap 'rm -f "$KEYSTORE"' EXIT
           printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
           mkdir -p signed
-          "${BT_DIR}zipalign" -f -p 4 "$UNSIGNED" signed/aligned.apk
+          "${BT_DIR}zipalign" -f -P 16 4 "$UNSIGNED" signed/aligned.apk
           "${BT_DIR}apksigner" sign \
             --ks "$KEYSTORE" \
             --ks-key-alias "$RELEASE_KEY_ALIAS" \
@@ -177,13 +179,13 @@ jobs:
           if gh release view custom >/dev/null 2>&1; then
             gh release upload custom \
               dist/moonfin.apk \
-              dist/moonfin-VERSION.txt \
               dist/moonfin-SHA256SUMS.txt \
               --clobber
           else
             gh release create custom \
               dist/moonfin.apk \
-              dist/moonfin-VERSION.txt \
               dist/moonfin-SHA256SUMS.txt \
               --title "Jellyfin lulospi"
           fi
+          # The version marker goes last: the scheduled check only trusts it once the rest is up.
+          gh release upload custom dist/moonfin-VERSION.txt --clobber
