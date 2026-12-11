@@ -1,0 +1,143 @@
+name: Build Custom Moonfin Smart TV packages (webOS, Tizen)
+
+on:
+  schedule:
+    - cron: '0 3,9,15,21 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if version matches'
+        type: boolean
+        default: false
+      tag:
+        description: 'Specific upstream tag (e.g. 3.1.1). Empty = latest release'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: Moonfin-Client/Smart-TV
+  SERVER_URL: https://tv.karbono.es:8920
+
+jobs:
+  check:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.compare.outputs.should_build }}
+      tag: ${{ steps.compare.outputs.tag }}
+      version: ${{ steps.compare.outputs.version }}
+    steps:
+      - name: Check upstream vs published Moonfin Smart TV version
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          fi
+          test -n "$TAG" && [ "$TAG" != "null" ] || { echo "Failed to resolve upstream Smart-TV tag" >&2; exit 1; }
+          [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "Invalid tag format" >&2; exit 1; }
+          VERSION="${TAG#v}"
+          echo "Upstream Smart-TV tag: $TAG (version $VERSION)"
+
+          CURRENT=$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/custom/moonfin-tv-VERSION.txt" 2>/dev/null | tr -d '[:space:]' || true)
+          echo "Published Smart TV version: ${CURRENT:-<none>}"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ "$INPUT_FORCE" = "true" ] || [ "$VERSION" != "$CURRENT" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Smart TV build up to date ($VERSION). Skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Check out customizer repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clone upstream Moonfin Smart-TV (${{ needs.check.outputs.tag }})
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_TAG" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+
+      - name: Patch default Jellyfin server
+        run: |
+          python3 scripts/patch_moonfin_tv_web_server.py upstream/src/pages/Login.jsx
+
+      - name: Set up Node
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '22'
+
+      # No MOONFIN_OTA_* variables on purpose: with them, installed TVs would update in place
+      # from upstream releases and lose the patched server.
+      - name: Install dependencies
+        working-directory: upstream
+        run: |
+          npm ci
+          npm install -g @webos-tools/cli@3.2.5
+
+      - name: Build webOS ipk
+        working-directory: upstream
+        run: |
+          npm run package:webos
+          ls -l out
+
+      - name: Build Tizen wgt (unsigned)
+        working-directory: upstream
+        run: |
+          npm run package:tizen -- --unsigned
+          ls -l out
+
+      - name: Verify injected server URL and package fixed-name assets
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          IPK=$(ls upstream/out/Moonfin_webOS_v*.ipk)
+          WGT=$(ls upstream/out/Moonfin_Tizen_Regular_v*.wgt)
+          DIST="dist"
+          mkdir -p "$DIST"
+          cp "$IPK" "$DIST/moonfin-webos.ipk"
+          cp "$WGT" "$DIST/moonfin-tizen.wgt"
+          python3 scripts/verify_moonfin.py "$DIST/moonfin-webos.ipk" "$DIST/moonfin-tizen.wgt"
+
+          printf '%s\n' "$VERSION" > "$DIST/moonfin-tv-VERSION.txt"
+          (cd "$DIST" && sha256sum moonfin-webos.ipk moonfin-tizen.wgt > moonfin-tv-SHA256SUMS.txt)
+          cat "$DIST/moonfin-tv-SHA256SUMS.txt"
+
+      - name: Upload Smart TV assets to custom release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view custom >/dev/null 2>&1; then
+            gh release upload custom \
+              dist/moonfin-webos.ipk \
+              dist/moonfin-tizen.wgt \
+              dist/moonfin-tv-VERSION.txt \
+              dist/moonfin-tv-SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create custom \
+              dist/moonfin-webos.ipk \
+              dist/moonfin-tizen.wgt \
+              dist/moonfin-tv-VERSION.txt \
+              dist/moonfin-tv-SHA256SUMS.txt \
+              --title "Jellyfin lulospi"
+          fi

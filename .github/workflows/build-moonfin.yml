@@ -1,0 +1,189 @@
+name: Build Custom Moonfin Android APK
+
+on:
+  schedule:
+    - cron: '45 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Force rebuild even if version matches'
+        type: boolean
+        default: false
+      tag:
+        description: 'Specific upstream tag (e.g. 3.1.1). Empty = latest release'
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  UPSTREAM_REPO: Moonfin-Client/Moonfin-Core
+  SERVER_URL: https://tv.karbono.es:8920
+
+jobs:
+  check:
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.compare.outputs.should_build }}
+      tag: ${{ steps.compare.outputs.tag }}
+      version: ${{ steps.compare.outputs.version }}
+    steps:
+      - name: Check upstream vs published Moonfin Android version
+        id: compare
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(gh api "repos/${UPSTREAM_REPO}/releases/latest" --jq '.tag_name')
+          fi
+          test -n "$TAG" && [ "$TAG" != "null" ] || { echo "Failed to resolve upstream Moonfin tag" >&2; exit 1; }
+          [[ "$TAG" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "Invalid tag format" >&2; exit 1; }
+          VERSION="${TAG#v}"
+          echo "Upstream Moonfin tag: $TAG (version $VERSION)"
+
+          CURRENT=$(curl -fsSL "https://github.com/${GITHUB_REPOSITORY}/releases/download/custom/moonfin-VERSION.txt" 2>/dev/null | tr -d '[:space:]' || true)
+          echo "Published Moonfin version: ${CURRENT:-<none>}"
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+          if [ "$INPUT_FORCE" = "true" ] || [ "$VERSION" != "$CURRENT" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Moonfin build up to date ($VERSION). Skipping build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Check out customizer repo
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Clone upstream Moonfin-Core (${{ needs.check.outputs.tag }})
+        env:
+          UPSTREAM_TAG: ${{ needs.check.outputs.tag }}
+        run: |
+          git clone --depth 1 --branch "$UPSTREAM_TAG" \
+            "https://github.com/${UPSTREAM_REPO}.git" upstream
+
+      - name: Read the Flutter version upstream builds with
+        id: flutter
+        run: |
+          FV=$(sed -n "s/^[[:space:]]*FLUTTER_VERSION:[[:space:]]*'\([0-9][0-9.]*\)'.*/\1/p" upstream/.github/workflows/build.yml | head -n 1)
+          [[ "$FV" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "Cannot read FLUTTER_VERSION from upstream build.yml" >&2; exit 1; }
+          echo "Flutter $FV"
+          echo "version=$FV" >> "$GITHUB_OUTPUT"
+
+      - name: Patch default Jellyfin server
+        run: |
+          python3 scripts/patch_moonfin_server.py upstream/lib/auth/repositories/server_repository.dart
+
+      - name: Set up Java
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2
+        with:
+          flutter-version: ${{ steps.flutter.outputs.version }}
+          cache: true
+
+      - name: Limit Gradle memory
+        run: |
+          mkdir -p ~/.gradle
+          cat >> ~/.gradle/gradle.properties <<'PROPS'
+          org.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G -XX:ReservedCodeCacheSize=256m
+          kotlin.daemon.jvmargs=-Xmx2G
+          PROPS
+
+      - name: Build release APK (phones, tablets and Android TV; debug-signed here)
+        working-directory: upstream
+        env:
+          UPSTREAM_VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          # No keystore in this step: Gradle falls back to the debug key and the real
+          # signature is applied below, where no upstream code runs.
+          BUILD_NUMBER=$(sed -n 's/^version:[[:space:]]*[0-9.]*+\([0-9]*\).*/\1/p' pubspec.yaml | head -n 1)
+          test -n "$BUILD_NUMBER" || { echo "No build number in pubspec.yaml" >&2; exit 1; }
+          flutter pub get
+          flutter build apk --release \
+            --flavor mobile \
+            --build-name "$UPSTREAM_VERSION" \
+            --build-number "$BUILD_NUMBER" \
+            --dart-define=DISTRIBUTION_CHANNEL=apk
+
+      - name: Sign release APK (isolated, no upstream code runs here)
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          test -n "$RELEASE_KEYSTORE_BASE64" || { echo 'Missing RELEASE_KEYSTORE_BASE64 secret.' >&2; exit 1; }
+          UNSIGNED=upstream/build/app/outputs/flutter-apk/app-mobile-release.apk
+          test -f "$UNSIGNED" || { echo "Built APK not found" >&2; exit 1; }
+          BT_DIR=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -n 1)
+          KEYSTORE="$RUNNER_TEMP/release-key.jks"
+          trap 'rm -f "$KEYSTORE"' EXIT
+          printf '%s' "$RELEASE_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+          mkdir -p signed
+          "${BT_DIR}zipalign" -f -p 4 "$UNSIGNED" signed/aligned.apk
+          "${BT_DIR}apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$RELEASE_KEY_ALIAS" \
+            --ks-pass env:RELEASE_STORE_PASSWORD \
+            --key-pass env:RELEASE_KEY_PASSWORD \
+            --out signed/signed.apk signed/aligned.apk
+          "${BT_DIR}apksigner" verify --print-certs signed/signed.apk
+
+      - name: Verify injected server URL, package id and package fixed-name assets
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          APK="signed/signed.apk"
+          test -f "$APK" || { echo "Built Moonfin APK not found" >&2; exit 1; }
+          BT_DIR=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -n 1)
+          "${BT_DIR}aapt2" dump badging "$APK" | grep -q "^package: name='org.moonfin.androidtv'" \
+            || { echo "Unexpected applicationId" >&2; exit 1; }
+          "${BT_DIR}aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|leanback-launchable|uses-feature-not-required: name='android.software.leanback')" || true
+          DIST="dist"
+          mkdir -p "$DIST"
+
+          cp "$APK" "$DIST/moonfin.apk"
+          python3 scripts/verify_moonfin.py "$DIST/moonfin.apk"
+
+          printf '%s\n' "$VERSION" > "$DIST/moonfin-VERSION.txt"
+          (cd "$DIST" && sha256sum moonfin.apk > moonfin-SHA256SUMS.txt)
+          cat "$DIST/moonfin-SHA256SUMS.txt"
+
+      - name: Upload Moonfin assets to custom release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view custom >/dev/null 2>&1; then
+            gh release upload custom \
+              dist/moonfin.apk \
+              dist/moonfin-VERSION.txt \
+              dist/moonfin-SHA256SUMS.txt \
+              --clobber
+          else
+            gh release create custom \
+              dist/moonfin.apk \
+              dist/moonfin-VERSION.txt \
+              dist/moonfin-SHA256SUMS.txt \
+              --title "Jellyfin lulospi"
+          fi

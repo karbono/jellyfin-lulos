@@ -48,6 +48,9 @@ class WorkflowTests(unittest.TestCase):
             doc = self.load(p)
             self.assertFalse(SECRET_RE.search(str(doc.get("env", ""))))
             holders = [s for s in steps(doc) if SECRET_RE.search(str(s.get("env", "")) + str(s.get("with", "")))]
+            if p.name == "build-moonfin-tv.yml":  # webOS/Tizen packages are not signed with the APK key
+                self.assertEqual(holders, [])
+                continue
             self.assertEqual(len(holders), 1, p.name)
             self.assertIn("Sign", holders[0]["name"])
             self.assertIn("apksigner", holders[0]["run"])
@@ -71,7 +74,12 @@ class WorkflowTests(unittest.TestCase):
             self.assertNotRegex(bad, TAG_RE)
 
     def test_published_asset_names_unchanged(self):
-        expect = {"build-custom.yml": "jellyfin-lulos.apk", "build-tv.yml": "jellyfin-lulos-tv.apk"}
+        expect = {
+            "build-custom.yml": "jellyfin-lulos.apk",
+            "build-tv.yml": "jellyfin-lulos-tv.apk",
+            "build-moonfin.yml": "moonfin.apk",
+            "build-moonfin-tv.yml": "moonfin-webos.ipk",
+        }
         for name, apk in expect.items():
             text = (WF_DIR / name).read_text()
             self.assertIn(f"dist/{apk}", text)
