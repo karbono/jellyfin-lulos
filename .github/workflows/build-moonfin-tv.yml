@@ -1,4 +1,4 @@
-name: Build Custom Moonfin Smart TV packages (webOS, Tizen)
+name: Build Custom Moonfin Smart TV package (webOS)
 
 on:
   schedule:
@@ -84,32 +84,29 @@ jobs:
 
       - name: Patch default Jellyfin server
         run: |
-          python3 scripts/patch_moonfin_tv_web_server.py upstream/src/pages/Login.jsx
+          # Finds the login view of either upstream layout (3.1+ monorepo or the older src/pages).
+          python3 scripts/patch_moonfin_tv_web_server.py upstream
 
       - name: Set up Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: '22'
+          node-version: 'lts/*'   # what upstream's own CI uses for the webOS build
 
       # No MOONFIN_OTA_* variables on purpose: with them, installed TVs would update in place
       # from upstream releases and lose the patched server.
       - name: Install dependencies
         working-directory: upstream
         run: |
-          npm ci
+          npm ci --force
           npm install -g @webos-tools/cli@3.2.5
 
+      # 3.1+ monorepo: the packager leaves Moonfin_webOS_v<ver>.ipk in the repo root. Tizen is not built:
+      # it is not offered for download.
       - name: Build webOS ipk
         working-directory: upstream
         run: |
-          npm run package:webos
-          ls -l out
-
-      - name: Build Tizen wgt (unsigned)
-        working-directory: upstream
-        run: |
-          npm run package:tizen -- --unsigned
-          ls -l out
+          npm run build:webos
+          ls -l Moonfin_webOS_v*.ipk
 
       - name: Verify injected server URL and package fixed-name assets
         env:
@@ -117,20 +114,16 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          IPKS=(upstream/out/Moonfin_webOS_v*.ipk)
-          WGTS=(upstream/out/Moonfin_Tizen_Regular_v*.wgt)
+          IPKS=(upstream/Moonfin_webOS_v*.ipk upstream/out/Moonfin_webOS_v*.ipk)
           [ "${#IPKS[@]}" -eq 1 ] || { echo "Expected exactly one webOS ipk, found ${#IPKS[@]}" >&2; exit 1; }
-          [ "${#WGTS[@]}" -eq 1 ] || { echo "Expected exactly one Tizen wgt, found ${#WGTS[@]}" >&2; exit 1; }
           IPK="${IPKS[0]}"
-          WGT="${WGTS[0]}"
           DIST="dist"
           mkdir -p "$DIST"
           cp "$IPK" "$DIST/moonfin-webos.ipk"
-          cp "$WGT" "$DIST/moonfin-tizen.wgt"
-          python3 scripts/verify_moonfin.py "$DIST/moonfin-webos.ipk" "$DIST/moonfin-tizen.wgt"
+          python3 scripts/verify_moonfin.py "$DIST/moonfin-webos.ipk"
 
           printf '%s\n' "$VERSION" > "$DIST/moonfin-tv-VERSION.txt"
-          (cd "$DIST" && sha256sum moonfin-webos.ipk moonfin-tizen.wgt > moonfin-tv-SHA256SUMS.txt)
+          (cd "$DIST" && sha256sum moonfin-webos.ipk > moonfin-tv-SHA256SUMS.txt)
           cat "$DIST/moonfin-tv-SHA256SUMS.txt"
 
       - name: Hand the assets to the publish job
@@ -167,13 +160,11 @@ jobs:
           if gh release view custom >/dev/null 2>&1; then
             gh release upload custom \
               dist/moonfin-webos.ipk \
-              dist/moonfin-tizen.wgt \
               dist/moonfin-tv-SHA256SUMS.txt \
               --clobber
           else
             gh release create custom \
               dist/moonfin-webos.ipk \
-              dist/moonfin-tizen.wgt \
               dist/moonfin-tv-SHA256SUMS.txt \
               --title "Jellyfin lulospi"
           fi
