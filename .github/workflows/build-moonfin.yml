@@ -121,6 +121,7 @@ jobs:
               repos.maven { name = 'MavenCentralGoogleMirror'; url = mirrorUrl }
           }
           def settingsDeclaresRepos = false
+          def preferProject = true
           beforeSettings { settings ->
               addMirror(settings.pluginManagement.repositories)
               // An explicit plugin repository list drops the implicit Plugin Portal: keep it.
@@ -128,15 +129,27 @@ jobs:
               addMirror(settings.dependencyResolutionManagement.repositories)
           }
           settingsEvaluated { settings ->
-              // With PREFER_PROJECT a project repository list hides the settings one, and
-              // FAIL_ON_PROJECT_REPOS rejects it: when settings declares repositories, the
-              // mirror already leads that list and projects are left alone.
-              settingsDeclaresRepos = settings.dependencyResolutionManagement.repositories.size() > 1
+              def drm = settings.dependencyResolutionManagement
+              settingsDeclaresRepos = drm.repositories.size() > 1
+              preferProject = drm.repositoriesMode.get() == RepositoriesMode.PREFER_PROJECT
           }
-          allprojects {
+          allprojects { project ->
               addMirror(buildscript.repositories)
+              // PREFER_SETTINGS / FAIL_ON_PROJECT_REPOS: settings list rules, mirror leads it.
+              if (!preferProject) return
               if (!settingsDeclaresRepos) {
+                  // No settings list to hide: the mirror leads whatever the project adds.
                   addMirror(repositories)
+              } else {
+                  // A non-empty project list hides the settings one: put the mirror first
+                  // only in projects that declare their own repositories.
+                  project.afterEvaluate {
+                      if (!repositories.isEmpty()) {
+                          def mirror = repositories.maven { name = 'MavenCentralGoogleMirror'; url = mirrorUrl }
+                          repositories.remove(mirror)
+                          repositories.addFirst(mirror)
+                      }
+                  }
               }
           }
           GRADLE
@@ -163,10 +176,10 @@ jobs:
                 --flavor mobile \
                 --build-name "$UPSTREAM_VERSION" \
                 --build-number "$BUILD_NUMBER" \
-                --dart-define=DISTRIBUTION_CHANNEL=apk 2>&1 | tee build.log; then
+                --dart-define=DISTRIBUTION_CHANNEL=apk 2>&1 | tee "$RUNNER_TEMP/build.log"; then
               break
             fi
-            if [ "$attempt" -eq 3 ] || ! grep -qE 'status code (429|5[0-9][0-9])|error while downloading artifacts|Could not GET|Read timed out|Connection reset' build.log; then
+            if [ "$attempt" -eq 3 ] || ! grep -qE 'status code (429|5[0-9][0-9])|Read timed out|Connect timed out|Connection reset|Remote host terminated the handshake' "$RUNNER_TEMP/build.log"; then
               echo "flutter build apk failed (attempt $attempt)" >&2
               exit 1
             fi
