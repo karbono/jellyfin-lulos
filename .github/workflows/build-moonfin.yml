@@ -186,13 +186,16 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
+          set -euo pipefail
           APK="signed/signed.apk"
           test -f "$APK" || { echo "Signed Moonfin APK not found" >&2; exit 1; }
           BT_DIR=$(ls -d "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/ | sort -V | tail -n 1)
           # applicationId of upstream's "mobile" flavor (android/app/build.gradle): one APK for phones and TV.
-          "${BT_DIR}aapt2" dump badging "$APK" | grep -q "^package: name='org.moonfin.androidtv'" \
+          # Badging captured once: piping aapt2 into `grep -q` would SIGPIPE under pipefail.
+          BADGING=$("${BT_DIR}aapt2" dump badging "$APK")
+          grep -q "^package: name='org.moonfin.androidtv'" <<<"$BADGING" \
             || { echo "Unexpected applicationId (upstream mobile flavor changed?)" >&2; exit 1; }
-          "${BT_DIR}aapt2" dump badging "$APK" | grep -E "^(package|sdkVersion|leanback-launchable|uses-feature-not-required: name='android.software.leanback')" || true
+          grep -E "^(package|sdkVersion|leanback-launchable|uses-feature-not-required: name='android.software.leanback')" <<<"$BADGING" || true
           DIST="dist"
           mkdir -p "$DIST"
           cp "$APK" "$DIST/moonfin.apk"

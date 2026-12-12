@@ -3,17 +3,27 @@
 
 Scans every file recursively, opening nested zip/tar/gzip/ar containers (an .ipk is an ar
 archive holding data.tar.gz; Flutter keeps Dart strings in lib/*/libapp.so).
+
+Strict: the URL must be found where the patch puts it, not just anywhere in the package:
+  .apk        -> a lib/<abi>/libapp.so (Dart AOT, patched server_repository.dart)
+  .ipk / .wgt -> a .js bundle (patched Login.jsx)
 """
 
 import gzip
 import io
 import os
+import re
 import sys
 import tarfile
 import zipfile
 from pathlib import Path
 
 URL = os.environ.get("SERVER_URL", "https://tv.karbono.es:8920").strip().rstrip("/").encode()
+EXPECTED = {
+    ".apk": re.compile(r"(^|/)lib/[^/]+/libapp\.so$"),
+    ".ipk": re.compile(r"\.js$"),
+    ".wgt": re.compile(r"\.js$"),
+}
 
 
 def ar_members(data: bytes):
@@ -24,28 +34,28 @@ def ar_members(data: bytes):
         pos += 60 + size + (size & 1)
 
 
-def scan(data: bytes, depth: int = 0) -> bool:
-    if URL in data:
-        return True
+def scan(data: bytes, path: str = "", depth: int = 0) -> list:
+    """Return the member paths (innermost leaf files) whose bytes contain URL."""
     if depth > 4:
-        return False
+        return [path] if URL in data else []
     if data[:4] == b"PK\x03\x04":
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                return any(scan(zf.read(n), depth + 1) for n in zf.namelist())
+                return [h for n in zf.namelist() for h in scan(zf.read(n), n, depth + 1)]
         except zipfile.BadZipFile:
-            return False
-    if data[:2] == b"\x1f\x8b":
+            pass
+    elif data[:2] == b"\x1f\x8b":
         try:
-            return scan(gzip.decompress(data), depth + 1)
+            return scan(gzip.decompress(data), path, depth + 1)
         except OSError:
-            return False
-    if data[:8] == b"!<arch>\n":
-        return any(scan(m, depth + 1) for m in ar_members(data))
-    if data[257:262] == b"ustar":
+            pass
+    elif data[:8] == b"!<arch>\n":
+        return [h for i, m in enumerate(ar_members(data)) for h in scan(m, f"{path}#ar{i}", depth + 1)]
+    elif data[257:262] == b"ustar":
         with tarfile.open(fileobj=io.BytesIO(data)) as tf:
-            return any(scan(tf.extractfile(m).read(), depth + 1) for m in tf.getmembers() if m.isfile())
-    return False
+            return [h for m in tf.getmembers() if m.isfile()
+                    for h in scan(tf.extractfile(m).read(), m.name, depth + 1)]
+    return [path] if URL in data else []
 
 
 if __name__ == "__main__":
@@ -55,6 +65,12 @@ if __name__ == "__main__":
         p = Path(arg)
         if not p.is_file():
             sys.exit(f"ERROR: not found: {p}")
-        if not scan(p.read_bytes()):
-            sys.exit(f"ERROR: {URL.decode()} not found in {p.name}")
-        print(f"OK: Verified {URL.decode()} in {p.name}")
+        expected = EXPECTED.get(p.suffix.lower())
+        if expected is None:
+            sys.exit(f"ERROR: unsupported package type: {p.name}")
+        hits = scan(p.read_bytes())
+        good = [h for h in hits if expected.search(h)]
+        if not good:
+            where = ", ".join(hits) if hits else "nowhere"
+            sys.exit(f"ERROR: {URL.decode()} not in the expected place ({expected.pattern}) of {p.name}; found: {where}")
+        print(f"OK: Verified {URL.decode()} in {p.name}: {', '.join(good)}")

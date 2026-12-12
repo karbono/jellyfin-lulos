@@ -115,6 +115,7 @@ jobs:
         env:
           VERSION: ${{ needs.check.outputs.version }}
         run: |
+          set -euo pipefail
           shopt -s nullglob
           IPKS=(upstream/out/Moonfin_webOS_v*.ipk)
           WGTS=(upstream/out/Moonfin_Tizen_Regular_v*.wgt)
