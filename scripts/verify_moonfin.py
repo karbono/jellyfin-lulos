@@ -20,7 +20,7 @@ from pathlib import Path
 
 URL = os.environ.get("SERVER_URL", "https://tv.karbono.es:8920").strip().rstrip("/").encode()
 EXPECTED = {
-    ".apk": re.compile(r"(^|/)lib/[^/]+/libapp\.so$"),
+    ".apk": re.compile(r"^lib/[^/!]+/libapp\.so$"),  # top level: the library Android loads
     ".ipk": re.compile(r"\.js$"),
     ".wgt": re.compile(r"\.js$"),
 }
@@ -41,7 +41,8 @@ def scan(data: bytes, path: str = "", depth: int = 0) -> list:
     if data[:4] == b"PK\x03\x04":
         try:
             with zipfile.ZipFile(io.BytesIO(data)) as zf:
-                return [h for n in zf.namelist() for h in scan(zf.read(n), n, depth + 1)]
+                return [h for n in zf.namelist()
+                        for h in scan(zf.read(n), f"{path}!/{n}" if path else n, depth + 1)]
         except zipfile.BadZipFile:
             pass
     elif data[:2] == b"\x1f\x8b":
@@ -54,7 +55,7 @@ def scan(data: bytes, path: str = "", depth: int = 0) -> list:
     elif data[257:262] == b"ustar":
         with tarfile.open(fileobj=io.BytesIO(data)) as tf:
             return [h for m in tf.getmembers() if m.isfile()
-                    for h in scan(tf.extractfile(m).read(), m.name, depth + 1)]
+                    for h in scan(tf.extractfile(m).read(), f"{path}!/{m.name}" if path else m.name, depth + 1)]
     return [path] if URL in data else []
 
 
