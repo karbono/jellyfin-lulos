@@ -120,18 +120,22 @@ jobs:
           def addMirror = { RepositoryHandler repos ->
               repos.maven { name = 'MavenCentralGoogleMirror'; url = mirrorUrl }
           }
-          def failOnProjectRepos = false
+          def settingsDeclaresRepos = false
           beforeSettings { settings ->
               addMirror(settings.pluginManagement.repositories)
+              // An explicit plugin repository list drops the implicit Plugin Portal: keep it.
+              settings.pluginManagement.repositories.gradlePluginPortal()
               addMirror(settings.dependencyResolutionManagement.repositories)
           }
           settingsEvaluated { settings ->
-              failOnProjectRepos = settings.dependencyResolutionManagement.repositoriesMode.get() ==
-                  RepositoriesMode.FAIL_ON_PROJECT_REPOS
+              // With PREFER_PROJECT a project repository list hides the settings one, and
+              // FAIL_ON_PROJECT_REPOS rejects it: when settings declares repositories, the
+              // mirror already leads that list and projects are left alone.
+              settingsDeclaresRepos = settings.dependencyResolutionManagement.repositories.size() > 1
           }
           allprojects {
               addMirror(buildscript.repositories)
-              if (!failOnProjectRepos) {
+              if (!settingsDeclaresRepos) {
                   addMirror(repositories)
               }
           }
@@ -151,20 +155,22 @@ jobs:
           BUILD_NUMBER=$(sed -n 's/^version:[[:space:]]*[0-9.]*+\([0-9]*\).*/\1/p' pubspec.yaml | head -n 1)
           test -n "$BUILD_NUMBER" || { echo "No build number in pubspec.yaml" >&2; exit 1; }
           flutter pub get
-          # Retry with backoff: a 429 from a Maven repository is transient.
+          set -o pipefail  # keep flutter's exit status through tee
+          # Retry with backoff only on network errors (429 from a Maven repository is
+          # transient); a real build failure stops at once.
           for attempt in 1 2 3; do
             if flutter build apk --release \
                 --flavor mobile \
                 --build-name "$UPSTREAM_VERSION" \
                 --build-number "$BUILD_NUMBER" \
-                --dart-define=DISTRIBUTION_CHANNEL=apk; then
+                --dart-define=DISTRIBUTION_CHANNEL=apk 2>&1 | tee build.log; then
               break
             fi
-            if [ "$attempt" -eq 3 ]; then
-              echo "flutter build apk failed 3 times" >&2
+            if [ "$attempt" -eq 3 ] || ! grep -qE 'status code (429|5[0-9][0-9])|error while downloading artifacts|Could not GET|Read timed out|Connection reset' build.log; then
+              echo "flutter build apk failed (attempt $attempt)" >&2
               exit 1
             fi
-            echo "Build attempt $attempt failed; retrying in $((attempt * 90)) s" >&2
+            echo "Network error on attempt $attempt; retrying in $((attempt * 90)) s" >&2
             sleep $((attempt * 90))
           done
 
