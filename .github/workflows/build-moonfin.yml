@@ -106,9 +106,36 @@ jobs:
           flutter-version: ${{ steps.flutter.outputs.version }}
           cache: true
 
-      - name: Limit Gradle memory
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a # v4
+
+      - name: Limit Gradle memory and mirror Maven Central
         run: |
-          mkdir -p ~/.gradle
+          mkdir -p ~/.gradle/init.d
+          # Maven Central answers 429 to shared GitHub runner IPs. Google's mirror goes
+          # first in every repository list; anything it lacks falls through to the
+          # repositories upstream declares.
+          cat > ~/.gradle/init.d/maven-central-mirror.gradle <<'GRADLE'
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          def addMirror = { RepositoryHandler repos ->
+              repos.maven { name = 'MavenCentralGoogleMirror'; url = mirrorUrl }
+          }
+          def failOnProjectRepos = false
+          beforeSettings { settings ->
+              addMirror(settings.pluginManagement.repositories)
+              addMirror(settings.dependencyResolutionManagement.repositories)
+          }
+          settingsEvaluated { settings ->
+              failOnProjectRepos = settings.dependencyResolutionManagement.repositoriesMode.get() ==
+                  RepositoriesMode.FAIL_ON_PROJECT_REPOS
+          }
+          allprojects {
+              addMirror(buildscript.repositories)
+              if (!failOnProjectRepos) {
+                  addMirror(repositories)
+              }
+          }
+          GRADLE
           cat >> ~/.gradle/gradle.properties <<'PROPS'
           org.gradle.jvmargs=-Xmx4G -XX:MaxMetaspaceSize=1G -XX:ReservedCodeCacheSize=256m
           kotlin.daemon.jvmargs=-Xmx2G
@@ -124,11 +151,22 @@ jobs:
           BUILD_NUMBER=$(sed -n 's/^version:[[:space:]]*[0-9.]*+\([0-9]*\).*/\1/p' pubspec.yaml | head -n 1)
           test -n "$BUILD_NUMBER" || { echo "No build number in pubspec.yaml" >&2; exit 1; }
           flutter pub get
-          flutter build apk --release \
-            --flavor mobile \
-            --build-name "$UPSTREAM_VERSION" \
-            --build-number "$BUILD_NUMBER" \
-            --dart-define=DISTRIBUTION_CHANNEL=apk
+          # Retry with backoff: a 429 from a Maven repository is transient.
+          for attempt in 1 2 3; do
+            if flutter build apk --release \
+                --flavor mobile \
+                --build-name "$UPSTREAM_VERSION" \
+                --build-number "$BUILD_NUMBER" \
+                --dart-define=DISTRIBUTION_CHANNEL=apk; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              echo "flutter build apk failed 3 times" >&2
+              exit 1
+            fi
+            echo "Build attempt $attempt failed; retrying in $((attempt * 90)) s" >&2
+            sleep $((attempt * 90))
+          done
 
       - name: Hand the unsigned APK to the signing job
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
