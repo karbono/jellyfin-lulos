@@ -90,7 +90,7 @@ jobs:
       - name: Set up Node
         uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
-          node-version: 'lts/*'   # what upstream's own CI uses for the webOS build
+          node-version: '24'   # current LTS, the one upstream's CI (lts/*) resolves to; pinned for reproducibility
 
       # No MOONFIN_OTA_* variables on purpose: with them, installed TVs would update in place
       # from upstream releases and lose the patched server.
@@ -114,7 +114,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          IPKS=(upstream/Moonfin_webOS_v*.ipk upstream/out/Moonfin_webOS_v*.ipk)
+          IPKS=(upstream/Moonfin_webOS_v*.ipk)   # 3.1+ layout only (build:webos writes to the repo root)
           [ "${#IPKS[@]}" -eq 1 ] || { echo "Expected exactly one webOS ipk, found ${#IPKS[@]}" >&2; exit 1; }
           IPK="${IPKS[0]}"
           DIST="dist"
