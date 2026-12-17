@@ -100,13 +100,19 @@ jobs:
           npm ci --force
           npm install -g @webos-tools/cli@3.2.5
 
-      # 3.1+ monorepo: the packager leaves Moonfin_webOS_v<ver>.ipk in the repo root. Tizen is not built:
-      # it is not offered for download.
+      # 3.2+: build:webos only compiles; package:webos builds legacy + modern and writes
+      # out/Moonfin_webOS_v<ver>.ipk. 3.1: build:webos leaves the ipk in the repo root.
+      # Tizen is not built: it is not offered for download.
       - name: Build webOS ipk
         working-directory: upstream
         run: |
-          npm run build:webos
-          ls -l Moonfin_webOS_v*.ipk
+          set -euo pipefail
+          if jq -e '.scripts["package:webos"]' package.json >/dev/null; then
+            npm run package:webos
+          else
+            npm run build:webos
+          fi
+          ls -l out/Moonfin_webOS_v*.ipk Moonfin_webOS_v*.ipk 2>/dev/null || true
 
       - name: Verify injected server URL and package fixed-name assets
         env:
@@ -114,7 +120,7 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          IPKS=(upstream/Moonfin_webOS_v*.ipk)   # 3.1+ layout only (build:webos writes to the repo root)
+          IPKS=(upstream/out/Moonfin_webOS_v*.ipk upstream/Moonfin_webOS_v*.ipk)   # 3.2+ out/, 3.1 repo root
           [ "${#IPKS[@]}" -eq 1 ] || { echo "Expected exactly one webOS ipk, found ${#IPKS[@]}" >&2; exit 1; }
           IPK="${IPKS[0]}"
           DIST="dist"
