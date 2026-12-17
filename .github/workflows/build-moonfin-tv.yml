@@ -120,7 +120,8 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          IPKS=(upstream/out/Moonfin_webOS_v*.ipk upstream/Moonfin_webOS_v*.ipk)   # 3.2+ out/, 3.1 repo root
+          IPKS=(upstream/out/Moonfin_webOS_v*.ipk)                                  # 3.2+ layout
+          [ "${#IPKS[@]}" -gt 0 ] || IPKS=(upstream/Moonfin_webOS_v*.ipk)            # 3.1: repo root
           [ "${#IPKS[@]}" -eq 1 ] || { echo "Expected exactly one webOS ipk, found ${#IPKS[@]}" >&2; exit 1; }
           IPK="${IPKS[0]}"
           DIST="dist"
